@@ -57,6 +57,8 @@ The notebook downloads these GGUF/ComfyUI files and can store them in a private 
 
 The weights are not included in this GitHub repository. Each model's own license and terms apply. The project code is MIT licensed.
 
+Upstream references: [Qwen-Image-2512 GGUF](https://huggingface.co/byteshape/Qwen-Image-2512-GGUF), [Qwen-Image-Edit-2511 GGUF](https://huggingface.co/unsloth/Qwen-Image-Edit-2511-GGUF), [ComfyUI](https://github.com/Comfy-Org/ComfyUI), [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF), and the [OpenCode local plugin guide](https://opencode.ai/docs/plugins/).
+
 ## Local service
 
 For an existing ComfyUI with the listed models and GGUF nodes installed:
