@@ -81,9 +81,21 @@ def _log(event: str, job_id: str, **details: Any) -> None:
 
 
 def _set_job(job_id: str, **changes: Any) -> None:
+    stage_event = None
     with _jobs_lock:
-        if job_id in _jobs:
-            _jobs[job_id].update(changes)
+        job = _jobs.get(job_id)
+        if job is not None:
+            previous_stage = job.get("stage")
+            job.update(changes)
+            next_stage = job.get("stage")
+            if next_stage and next_stage != previous_stage:
+                stage_event = {
+                    "stage": str(next_stage)[:120],
+                    "status": str(job.get("status", "running"))[:32],
+                    "progress": int(job.get("progress", 0) or 0),
+                }
+    if stage_event:
+        _log("job_stage", job_id, **stage_event)
 
 
 def _safe_image_upload(upload: UploadFile | None, job_id: str, slot: str) -> Path | None:
@@ -234,20 +246,75 @@ def _edit_workflow(base_image: str, layout_reference: str | None, portrait_refer
     return graph, "12"
 
 
+def _comfy_error_details(history: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    status = history.get("status") or {}
+    for item in status.get("messages", []) if isinstance(status, dict) else []:
+        if not isinstance(item, (list, tuple)) or len(item) < 2 or not isinstance(item[1], dict):
+            continue
+        event, payload = str(item[0]), item[1]
+        if event not in {"execution_error", "execution_interrupted"}:
+            continue
+        node_id = str(payload.get("node_id", "?"))[:32]
+        node_type = str(payload.get("node_type", "unknown node"))[:100]
+        exception_type = str(payload.get("exception_type", "ComfyUIError"))[:100]
+        message = str(payload.get("exception_message", "No exception message returned."))[:500]
+        detail = f"{exception_type} in {node_type} (node {node_id}): {message}"
+        trace = payload.get("traceback") or []
+        trace_tail = [str(line).strip()[:240] for line in trace[-2:] if str(line).strip()] if isinstance(trace, list) else []
+        return detail, {
+            "node_id": node_id,
+            "node_type": node_type,
+            "exception_type": exception_type,
+            "exception_message": message,
+            "traceback_tail": trace_tail,
+        }
+    return "ComfyUI marked the workflow as failed but returned no node-level error details.", {
+        "status": str(status.get("status_str", "error"))[:40] if isinstance(status, dict) else "error"
+    }
+
+
 def _wait_for_comfy_image(graph: dict[str, Any], output_node: str, job_id: str, stage: str) -> bytes:
     client_id = uuid.uuid4().hex
     response = _comfy_request("POST", "/prompt", json={"prompt": graph, "client_id": client_id}).json()
     prompt_id = response.get("prompt_id")
     if not prompt_id:
-        raise RuntimeError("ComfyUI did not return a prompt id.")
+        error = response.get("error") or {}
+        safe_error = {}
+        if isinstance(error, dict):
+            safe_error = {key: str(error[key])[:300] for key in ("type", "message") if error.get(key) is not None}
+        elif error:
+            safe_error = {"message": str(error)[:300]}
+        safe_node_errors = []
+        node_errors = response.get("node_errors") or {}
+        if isinstance(node_errors, dict):
+            for node_id, node_error in list(node_errors.items())[:8]:
+                if not isinstance(node_error, dict):
+                    continue
+                item = {"node_id": str(node_id)[:32]}
+                if node_error.get("class_type"):
+                    item["node_type"] = str(node_error["class_type"])[:100]
+                errors = node_error.get("errors") or []
+                if isinstance(errors, list):
+                    item["errors"] = [
+                        {key: str(err[key])[:250] for key in ("type", "message") if err.get(key) is not None}
+                        for err in errors[:4] if isinstance(err, dict)
+                    ]
+                safe_node_errors.append(item)
+        detail = json.dumps({"error": safe_error, "node_errors": safe_node_errors}, ensure_ascii=False)
+        _log("comfy_workflow_rejected", job_id, stage=stage, detail=detail[:1500])
+        raise RuntimeError("ComfyUI rejected the workflow: " + detail[:1000])
+    _set_job(job_id, stage=stage + " (ComfyUI queued)", updated_at=_now())
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
         history = _comfy_request("GET", "/history/" + str(prompt_id)).json().get(str(prompt_id))
         if history and history.get("status", {}).get("status_str") == "error":
-            raise RuntimeError("ComfyUI reported an error while running " + stage + ".")
+            detail, fields = _comfy_error_details(history)
+            _log("comfy_execution_error", job_id, stage=stage, prompt_id=str(prompt_id)[:80], **fields)
+            raise RuntimeError(f"ComfyUI failed during {stage}: {detail}")
         images = (history or {}).get("outputs", {}).get(output_node, {}).get("images", [])
         if images:
             image_info = images[0]
+            _log("comfy_image_ready", job_id, stage=stage, prompt_id=str(prompt_id)[:80])
             return _comfy_request("GET", "/view", params=image_info, timeout=(15, 180)).content
         _set_job(job_id, stage=stage, updated_at=_now())
         time.sleep(3)
@@ -419,8 +486,9 @@ def _run_job(job_id: str, prompt: str, document_type: str, quality: str, steps: 
         _set_job(job_id, status="complete", stage="Complete", progress=100, output=str(output), elapsed_seconds=round(time.monotonic() - started, 1), updated_at=_now())
         _log("job_complete", job_id, document_type=document_type, elapsed_seconds=round(time.monotonic() - started, 1), bytes=output.stat().st_size)
     except Exception as exc:
-        _set_job(job_id, status="failed", stage="Failed", error=f"{type(exc).__name__}: {str(exc)[:350]}", updated_at=_now())
-        _log("job_failed", job_id, error_type=type(exc).__name__)
+        error_message = f"{type(exc).__name__}: {str(exc)[:1000]}"
+        _set_job(job_id, status="failed", stage="Failed", error=error_message[:1200], updated_at=_now())
+        _log("job_failed", job_id, error_type=type(exc).__name__, error_message=error_message[:1200])
     finally:
         for path in (layout_path, portrait_path, UPLOAD_DIR / f"{job_id}_generated.png"):
             if path:
@@ -534,5 +602,5 @@ const el=x=>document.getElementById(x),keyStore="fictional-document-studio-key";
 async function health(){try{const r=await fetch("/healthz");const j=await r.json();el("serviceStatus").textContent=j.comfyui&&j.cuda_device_count>=2&&j.gpu_only?`Kaggle studio online · Qwen split 50/50 across both GPUs`:"Dual-GPU ComfyUI is starting or unavailable"}catch{el("serviceStatus").textContent="Kaggle session not reachable"}}health();
 async function testKey(k){const r=await fetch("/api/jobs/no-such-job",{headers:{Authorization:"Bearer "+k}});return r.status===404}
 el("connect").onclick=async()=>{const k=el("key").value.trim();el("authError").textContent="Checking key…";try{if(!await testKey(k))throw Error("Key was rejected.");apiKey=k;sessionStorage.setItem(keyStore,k);el("authCard").classList.add("hidden");el("studio").classList.remove("hidden");el("authError").textContent=""}catch(e){el("authError").textContent=e.message}};
-const form=el("form");form.onsubmit=async e=>{e.preventDefault();if(active)return;active=true;el("generate").disabled=true;el("result").innerHTML="<div class='empty'>Preparing your prompt and references…</div>";el("bar").style.width="4%";el("badge").textContent="QUEUED";el("stage").textContent="Submitting job";el("timing").textContent="";try{const fd=new FormData(form);const fields={};for(const [k,n] of [["name","field_name"],["title","field_title"],["organization","field_organization"],["issued","field_issued"],["valid_until","field_valid_until"],["reference_code","field_reference_code"],["description","field_description"]])fields[k]=fd.get(n)||"";fd.set("exact_fields",JSON.stringify(fields));fd.set("refine",el("refine").checked?"true":"false");for(const n of ["field_name","field_title","field_organization","field_issued","field_valid_until","field_reference_code","field_description"])fd.delete(n);const start=Date.now();const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+apiKey},body:fd});const j=await r.json();if(!r.ok)throw Error(j.detail||"Could not queue job");el("badge").textContent="RUNNING";while(true){await new Promise(ok=>setTimeout(ok,4000));const sr=await fetch("/api/jobs/"+j.job_id,{headers:{Authorization:"Bearer "+apiKey}});const s=await sr.json();if(!sr.ok)throw Error(s.detail||"Could not read job status");el("stage").textContent=s.stage||s.status;el("bar").style.width=Math.max(8,s.progress||10)+"%";if(s.status==="failed")throw Error(s.error||"Generation failed");if(s.status==="complete"){const rr=await fetch("/api/jobs/"+j.job_id+"/result",{headers:{Authorization:"Bearer "+apiKey}});if(!rr.ok)throw Error("Finished image could not be downloaded");const blob=await rr.blob();const url=URL.createObjectURL(blob);el("result").innerHTML="";const img=document.createElement("img");img.src=url;img.alt="Fictional sample, permanently marked not valid";el("result").appendChild(img);const a=document.createElement("a");a.href=url;a.download="fictional-sample-"+j.job_id+".png";a.textContent="Download PNG";a.style.color="#72ddc0";a.style.marginTop="12px";el("result").appendChild(a);el("badge").textContent="COMPLETE";el("bar").style.width="100%";el("timing").textContent="Completed in "+Math.round((Date.now()-start)/1000)+" seconds · Job "+j.job_id;break}}}catch(err){el("badge").textContent="ERROR";el("stage").textContent=err.message;el("result").innerHTML="<div class='empty'>The job stopped. Check the Kaggle cell output for the ComfyUI error details.</div>"}finally{active=false;el("generate").disabled=false}};
+const form=el("form");form.onsubmit=async e=>{e.preventDefault();if(active)return;active=true;el("generate").disabled=true;el("result").innerHTML="<div class='empty'>Preparing your prompt and references…</div>";el("bar").style.width="4%";el("badge").textContent="QUEUED";el("stage").textContent="Submitting job";el("timing").textContent="";try{const fd=new FormData(form);const fields={};for(const [k,n] of [["name","field_name"],["title","field_title"],["organization","field_organization"],["issued","field_issued"],["valid_until","field_valid_until"],["reference_code","field_reference_code"],["description","field_description"]])fields[k]=fd.get(n)||"";fd.set("exact_fields",JSON.stringify(fields));fd.set("refine",el("refine").checked?"true":"false");for(const n of ["field_name","field_title","field_organization","field_issued","field_valid_until","field_reference_code","field_description"])fd.delete(n);const start=Date.now();const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+apiKey},body:fd});const j=await r.json();if(!r.ok)throw Error(j.detail||"Could not queue job");el("badge").textContent="RUNNING";while(true){await new Promise(ok=>setTimeout(ok,4000));const sr=await fetch("/api/jobs/"+j.job_id,{headers:{Authorization:"Bearer "+apiKey}});const s=await sr.json();if(!sr.ok)throw Error(s.detail||"Could not read job status");el("stage").textContent=s.stage||s.status;el("bar").style.width=Math.max(8,s.progress||10)+"%";if(s.status==="failed")throw Error(s.error||"Generation failed");if(s.status==="complete"){const rr=await fetch("/api/jobs/"+j.job_id+"/result",{headers:{Authorization:"Bearer "+apiKey}});if(!rr.ok)throw Error("Finished image could not be downloaded");const blob=await rr.blob();const url=URL.createObjectURL(blob);el("result").innerHTML="";const img=document.createElement("img");img.src=url;img.alt="Fictional sample, permanently marked not valid";el("result").appendChild(img);const a=document.createElement("a");a.href=url;a.download="fictional-sample-"+j.job_id+".png";a.textContent="Download PNG";a.style.color="#72ddc0";a.style.marginTop="12px";el("result").appendChild(a);el("badge").textContent="COMPLETE";el("bar").style.width="100%";el("timing").textContent="Completed in "+Math.round((Date.now()-start)/1000)+" seconds · Job "+j.job_id;break}}}catch(err){el("badge").textContent="ERROR";el("stage").textContent=err.message;const box=document.createElement("div");box.className="empty";box.textContent="Generation failed: "+err.message+" · See the Kaggle live monitor for node and CUDA details.";el("result").replaceChildren(box)}finally{active=false;el("generate").disabled=false}};
 </script></body></html>'''

@@ -22,7 +22,7 @@ The interface offers fictional ID-card, certificate, and document-sample layouts
    - `KAGGLE_API_TOKEN` — optional; allows the notebook to upload a private model-cache dataset after downloading the files.
    - `HF_TOKEN` — optional; Hugging Face token for higher download limits. Model repositories are public.
 3. Run the notebook cells in order. The first model download is about 22 GB; a successful private cache can avoid downloading those weights on later sessions.
-4. Open the printed ngrok studio URL. Paste the value you used for `FORGE_INFERENCE_KEY` into the browser login. The page itself contains no credential.
+4. Start the final live-monitor cell, then open the printed ngrok studio URL. Paste the value you used for `FORGE_INFERENCE_KEY` into the browser login. The monitor prints job stages and node-level ComfyUI errors without logging prompts, fields, or image contents. Interrupt the monitor cell when finished; Kaggle may end a session independently.
 
 One ComfyUI process sees both T4s. The notebook installs a pinned ComfyUI-MultiGPU DisTorch2 GGUF loader and assigns each active Qwen diffusion model's layers 50/50 to `cuda:0` and `cuda:1`; the text encoder and VAE are assigned to `cuda:1`. ComfyUI starts in GPU-only mode and the notebook stops if both GPUs or the required multi-GPU nodes are missing. Generation and refinement still run sequentially, and each stage uses one model sharded across both cards.
 
