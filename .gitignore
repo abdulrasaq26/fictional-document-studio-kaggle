@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+*.key
+*TOKEN*
+*SECRET*
+generated_docs/
+outputs/
+cache/
+model_cache/
+ComfyUI/
+node_modules/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
