@@ -107,13 +107,17 @@ cells = [
     sk.log = lambda message: print("[Document Studio] " + str(message), flush=True)
 
     subprocess.run([
-        sys.executable, "-m", "pip", "install", "--quiet", "--upgrade",
-        "fastapi", "uvicorn", "python-multipart", "Pillow", "requests",
-        "huggingface_hub[hf_xet]", "pyngrok",
+        sys.executable, "-m", "pip", "install", "--quiet",
+        "fastapi", "uvicorn", "python-multipart", "Pillow<13", "requests",
+        "huggingface_hub[hf_xet]>=0.34,<2.0", "pyngrok",
     ], check=True, timeout=1800)
 
     if not torch.cuda.is_available():
-        raise RuntimeError("No CUDA GPU was found. Enable the Kaggle GPU accelerator, then rerun this cell.")
+        print("PyTorch:", torch.__version__, "| CUDA build:", torch.version.cuda, "| visible CUDA devices:", torch.cuda.device_count(), flush=True)
+        raise RuntimeError(
+            "This Kaggle session has no usable CUDA GPU. In Notebook Settings, select GPU T4 x2 "
+            "(or an available GPU accelerator), restart the session, then rerun the notebook cells from the top."
+        )
     GPU_NAMES = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
     if len(GPU_NAMES) < 2:
         raise RuntimeError(f"Two CUDA GPUs are required for the 50/50 Qwen model split; found {len(GPU_NAMES)}: {GPU_NAMES}")
