@@ -259,6 +259,25 @@ cells = [
     if (MULTIGPU_DIR / "requirements.txt").is_file():
         subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "-r", str(MULTIGPU_DIR / "requirements.txt")], check=True, timeout=900)
 
+    # This pinned DisTorch2 node imports lowvram_available from ComfyUI's old
+    # module surface. New ComfyUI releases removed that export. GPU-only mode
+    # never enters the node's low-VRAM branch, so default the missing flag to False.
+    DISTORCH_FILE = MULTIGPU_DIR / "distorch_2.py"
+    DISTORCH_SOURCE = DISTORCH_FILE.read_text(encoding="utf-8")
+    LEGACY_LOWVRAM_IMPORT = "from comfy.model_management import VRAMState, vram_state, lowvram_available, MIN_WEIGHT_MEMORY_RATIO"
+    COMPAT_LOWVRAM_IMPORT = (
+        "from comfy.model_management import VRAMState, vram_state, MIN_WEIGHT_MEMORY_RATIO\n"
+        "            lowvram_available = getattr(mm, 'lowvram_available', False)"
+    )
+    if LEGACY_LOWVRAM_IMPORT in DISTORCH_SOURCE:
+        DISTORCH_SOURCE = DISTORCH_SOURCE.replace(LEGACY_LOWVRAM_IMPORT, COMPAT_LOWVRAM_IMPORT, 1)
+        DISTORCH_FILE.write_text(DISTORCH_SOURCE, encoding="utf-8")
+        print("Applied ComfyUI lowvram_available compatibility fallback to the DisTorch2 node.", flush=True)
+    elif "lowvram_available = getattr(mm, 'lowvram_available', False)" in DISTORCH_SOURCE:
+        print("DisTorch2 lowvram_available compatibility fallback is already present.", flush=True)
+    else:
+        raise RuntimeError("Could not recognize the pinned DisTorch2 low-VRAM import; refusing to start with an unpatched node.")
+
     def link_model(source, target):
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_symlink() or target.exists():
