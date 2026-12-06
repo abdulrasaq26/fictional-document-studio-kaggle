@@ -375,10 +375,15 @@ cells = [
             ngrok.disconnect(tunnel.public_url)
         except Exception:
             pass
-    ngrok_tunnel = ngrok.connect(addr=STUDIO_PORT, proto="http", bind_tls=True)
+    # Use ngrok v3 endpoint fields. `bind_tls=True` is a legacy option which
+    # pyngrok translates to `schemes`; current agents reject that field.
+    ngrok_tunnel = ngrok.connect(
+        upstream={"url": f"http://127.0.0.1:{STUDIO_PORT}"},
+        bindings=["public"],
+    )
     STUDIO_PUBLIC_URL = ngrok_tunnel.public_url
     if not STUDIO_PUBLIC_URL.startswith("https://"):
-        STUDIO_PUBLIC_URL = "https://" + STUDIO_PUBLIC_URL.removeprefix("http://")
+        raise RuntimeError("ngrok did not return an HTTPS public endpoint: " + STUDIO_PUBLIC_URL)
 
     print("Fictional Document Studio:", STUDIO_PUBLIC_URL)
     print("Browser sign-in: paste your FORGE_INFERENCE_KEY Secret into the page. The key is not embedded in the URL.")
