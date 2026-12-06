@@ -24,7 +24,9 @@ The interface offers fictional ID-card, certificate, and document-sample layouts
 3. Run the notebook cells in order. The first model download is about 22 GB; a successful private cache can avoid downloading those weights on later sessions.
 4. Open the printed ngrok studio URL. Paste the value you used for `FORGE_INFERENCE_KEY` into the browser login. The page itself contains no credential.
 
-ComfyUI uses one T4 for diffusion with low-VRAM / CPU-VAE settings. Kaggle's two T4 cards do not combine into one 32 GB card. Image generation and refinement run sequentially; they may take several minutes, and the first run can be slow while ComfyUI loads weights.
+One ComfyUI process sees both T4s. The notebook installs a pinned ComfyUI-MultiGPU DisTorch2 GGUF loader and assigns each active Qwen diffusion model's layers 50/50 to `cuda:0` and `cuda:1`; the text encoder and VAE are assigned to `cuda:1`. ComfyUI starts in GPU-only mode and the notebook stops if both GPUs or the required multi-GPU nodes are missing. Generation and refinement still run sequentially, and each stage uses one model sharded across both cards.
+
+This is layer sharding for memory placement, not true tensor-parallel execution: the cards do not become one 32 GB device, and splitting weights does not guarantee faster generation. GPU-only mode may hit out-of-memory limits at higher resolutions. The multi-GPU node fork's published workflows were tested on other GPU configurations; this notebook has not been validated in a live Kaggle T4 x2 session.
 
 ## OpenCode setup
 
@@ -75,5 +77,6 @@ The web page is at `http://127.0.0.1:8765`. For local use, enter the `STUDIO_API
 ## Notes
 
 - The notebook is a prepared Kaggle workflow, not a claim that this exact image pipeline has been runtime-validated on every Kaggle T4 session. Kaggle availability, image-node compatibility, model download speed, and VRAM behavior can vary.
+- Multi-GPU loader source: [CrashSensei/ComfyUI-MultiGPUs](https://github.com/CrashSensei/ComfyUI-MultiGPUs), pinned in the notebook to commit `f0ff9ad4852180dbc00677dbfc1c4fcf37aa5d4f`. Its upstream [DisTorch2 GGUF loader](https://github.com/pollockjj/ComfyUI-MultiGPU/blob/main/web/docs/UnetLoaderGGUFDisTorch2MultiGPU.md) supports explicit device/ratio layer allocations. The upstream project is archived, so compatibility can change with future ComfyUI releases.
 - The cache-upload step is optional and private. If Kaggle reports a dataset permission or processing error, the current session can still use its downloaded model files; attach the cache only after Kaggle shows it as processed.
 - Treat uploaded reference images as data sent to your Kaggle runtime through the ngrok tunnel. Use fictional/non-sensitive samples.

@@ -33,6 +33,10 @@ GEN_MODEL = os.environ.get("QWEN_IMAGE_MODEL", "Qwen-Image-2512-Q3_K_S-3.04bpw.g
 EDIT_MODEL = os.environ.get("QWEN_EDIT_MODEL", "qwen-image-edit-2511-Q3_K_S.gguf")
 CLIP_MODEL = os.environ.get("QWEN_IMAGE_CLIP", "Qwen2.5-VL-7B-Instruct-Q4_K_L.gguf")
 VAE_MODEL = os.environ.get("QWEN_IMAGE_VAE", "qwen_image_vae.safetensors")
+MODEL_GPU_SPLIT = os.environ.get("QWEN_MODEL_GPU_SPLIT", "cuda:0,50%;cuda:1,50%")
+MODEL_COMPUTE_DEVICE = os.environ.get("QWEN_MODEL_COMPUTE_DEVICE", "cuda:0")
+CLIP_DEVICE = os.environ.get("QWEN_CLIP_DEVICE", "cuda:1")
+VAE_DEVICE = os.environ.get("QWEN_VAE_DEVICE", "cuda:1")
 OUT_DIR = Path(os.environ.get("STUDIO_OUTPUT_DIR", "./generated_docs")).resolve()
 UPLOAD_DIR = Path(os.environ.get("STUDIO_UPLOAD_DIR", "./.uploads")).resolve()
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
@@ -160,6 +164,23 @@ def _upload_to_comfy(path: Path, job_id: str, slot: str) -> str:
     return f"{folder}/{name}" if folder else name
 
 
+def _split_gguf_loader(model_name: str) -> dict[str, Any]:
+    """Load one GGUF diffusion model with its layers split across both T4 GPUs."""
+    if "cpu" in MODEL_GPU_SPLIT.lower():
+        raise RuntimeError("QWEN_MODEL_GPU_SPLIT must allocate model weights only to the two CUDA devices.")
+    return {
+        "class_type": "UnetLoaderGGUFDisTorch2MultiGPU",
+        "inputs": {
+            "unet_name": model_name,
+            "compute_device": MODEL_COMPUTE_DEVICE,
+            "virtual_vram_gb": 0.0,
+            "donor_device": "cuda:1",
+            "expert_mode_allocations": MODEL_GPU_SPLIT,
+            "eject_models": True,
+        },
+    }
+
+
 def _image_workflow(prompt: str, width: int, height: int, steps: int, seed: int, job_id: str) -> tuple[dict[str, Any], str]:
     safe_prompt = (
         "Create a polished background illustration only for a clearly fictional creative prop. "
@@ -170,9 +191,9 @@ def _image_workflow(prompt: str, width: int, height: int, steps: int, seed: int,
     )
     negative = "readable text, letters, numbers, real logos, official seals, QR code, barcode, machine readable zone, watermark removal"
     graph: dict[str, Any] = {
-        "1": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": CLIP_MODEL, "type": "qwen_image"}},
-        "2": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": GEN_MODEL}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_MODEL}},
+        "1": {"class_type": "CLIPLoaderGGUFMultiGPU", "inputs": {"clip_name": CLIP_MODEL, "type": "qwen_image", "device": CLIP_DEVICE}},
+        "2": _split_gguf_loader(GEN_MODEL),
+        "3": {"class_type": "VAELoaderMultiGPU", "inputs": {"vae_name": VAE_MODEL, "device": VAE_DEVICE}},
         "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 0], "text": safe_prompt}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 0], "text": negative}},
         "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
@@ -188,9 +209,9 @@ def _edit_workflow(base_image: str, layout_reference: str | None, portrait_refer
                    edit_prompt: str, steps: int, seed: int, job_id: str) -> tuple[dict[str, Any], str]:
     graph: dict[str, Any] = {
         "1": {"class_type": "LoadImage", "inputs": {"image": base_image}},
-        "2": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": CLIP_MODEL, "type": "qwen_image"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_MODEL}},
-        "4": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": EDIT_MODEL}},
+        "2": {"class_type": "CLIPLoaderGGUFMultiGPU", "inputs": {"clip_name": CLIP_MODEL, "type": "qwen_image", "device": CLIP_DEVICE}},
+        "3": {"class_type": "VAELoaderMultiGPU", "inputs": {"vae_name": VAE_MODEL, "device": VAE_DEVICE}},
+        "4": _split_gguf_loader(EDIT_MODEL),
         "7": {"class_type": "VAEEncode", "inputs": {"pixels": ["1", 0], "vae": ["3", 0]}},
         "8": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": seed, "steps": steps, "cfg": 4.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0], "denoise": 0.72}},
         "11": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
@@ -416,11 +437,26 @@ def home() -> HTMLResponse:
 
 @app.get("/healthz")
 def health() -> dict[str, Any]:
+    cuda_devices: list[dict[str, Any]] = []
     try:
-        comfy_ready = requests.get(COMFY + "/system_stats", timeout=5).ok
-    except requests.RequestException:
+        response = requests.get(COMFY + "/system_stats", timeout=5)
+        comfy_ready = response.ok
+        devices = response.json().get("devices", []) if comfy_ready else []
+        cuda_devices = [device for device in devices if str(device.get("type", "")).lower() == "cuda"]
+    except (requests.RequestException, ValueError):
         comfy_ready = False
-    return {"ok": True, "comfyui": comfy_ready, "studio": APP_TITLE, "watermark": "FICTIONAL • SAMPLE • NOT VALID"}
+    return {
+        "ok": True,
+        "comfyui": comfy_ready,
+        "cuda_device_count": len(cuda_devices),
+        "model_gpu_split": MODEL_GPU_SPLIT,
+        "model_compute_device": MODEL_COMPUTE_DEVICE,
+        "clip_device": CLIP_DEVICE,
+        "vae_device": VAE_DEVICE,
+        "gpu_only": os.environ.get("COMFY_GPU_ONLY", "true").lower() == "true",
+        "studio": APP_TITLE,
+        "watermark": "FICTIONAL • SAMPLE • NOT VALID",
+    }
 
 
 @app.post("/api/jobs", dependencies=[Depends(_auth)])
@@ -495,7 +531,7 @@ STUDIO_HTML = r'''<!doctype html>
 <section class="card"><div class="meta"><div><h3>Studio output</h3><div class="small" id="stage">Ready when you are</div></div><span class="pill" id="badge">READY</span></div><div class="progress"><div class="bar" id="bar"></div></div><div class="result" id="result"><div class="empty">Your finished design will appear here with the permanent fictional-sample watermark.</div></div><p class="small" id="timing"></p></section></main>
 </div><script>
 const el=x=>document.getElementById(x),keyStore="fictional-document-studio-key";let apiKey=sessionStorage.getItem(keyStore)||"";let active=false;
-async function health(){try{const r=await fetch("/healthz");const j=await r.json();el("serviceStatus").textContent=j.comfyui?"Kaggle studio online":"ComfyUI is starting or unavailable"}catch{el("serviceStatus").textContent="Kaggle session not reachable"}}health();
+async function health(){try{const r=await fetch("/healthz");const j=await r.json();el("serviceStatus").textContent=j.comfyui&&j.cuda_device_count>=2&&j.gpu_only?`Kaggle studio online · Qwen split 50/50 across both GPUs`:"Dual-GPU ComfyUI is starting or unavailable"}catch{el("serviceStatus").textContent="Kaggle session not reachable"}}health();
 async function testKey(k){const r=await fetch("/api/jobs/no-such-job",{headers:{Authorization:"Bearer "+k}});return r.status===404}
 el("connect").onclick=async()=>{const k=el("key").value.trim();el("authError").textContent="Checking key…";try{if(!await testKey(k))throw Error("Key was rejected.");apiKey=k;sessionStorage.setItem(keyStore,k);el("authCard").classList.add("hidden");el("studio").classList.remove("hidden");el("authError").textContent=""}catch(e){el("authError").textContent=e.message}};
 const form=el("form");form.onsubmit=async e=>{e.preventDefault();if(active)return;active=true;el("generate").disabled=true;el("result").innerHTML="<div class='empty'>Preparing your prompt and references…</div>";el("bar").style.width="4%";el("badge").textContent="QUEUED";el("stage").textContent="Submitting job";el("timing").textContent="";try{const fd=new FormData(form);const fields={};for(const [k,n] of [["name","field_name"],["title","field_title"],["organization","field_organization"],["issued","field_issued"],["valid_until","field_valid_until"],["reference_code","field_reference_code"],["description","field_description"]])fields[k]=fd.get(n)||"";fd.set("exact_fields",JSON.stringify(fields));fd.set("refine",el("refine").checked?"true":"false");for(const n of ["field_name","field_title","field_organization","field_issued","field_valid_until","field_reference_code","field_description"])fd.delete(n);const start=Date.now();const r=await fetch("/api/jobs",{method:"POST",headers:{Authorization:"Bearer "+apiKey},body:fd});const j=await r.json();if(!r.ok)throw Error(j.detail||"Could not queue job");el("badge").textContent="RUNNING";while(true){await new Promise(ok=>setTimeout(ok,4000));const sr=await fetch("/api/jobs/"+j.job_id,{headers:{Authorization:"Bearer "+apiKey}});const s=await sr.json();if(!sr.ok)throw Error(s.detail||"Could not read job status");el("stage").textContent=s.stage||s.status;el("bar").style.width=Math.max(8,s.progress||10)+"%";if(s.status==="failed")throw Error(s.error||"Generation failed");if(s.status==="complete"){const rr=await fetch("/api/jobs/"+j.job_id+"/result",{headers:{Authorization:"Bearer "+apiKey}});if(!rr.ok)throw Error("Finished image could not be downloaded");const blob=await rr.blob();const url=URL.createObjectURL(blob);el("result").innerHTML="";const img=document.createElement("img");img.src=url;img.alt="Fictional sample, permanently marked not valid";el("result").appendChild(img);const a=document.createElement("a");a.href=url;a.download="fictional-sample-"+j.job_id+".png";a.textContent="Download PNG";a.style.color="#72ddc0";a.style.marginTop="12px";el("result").appendChild(a);el("badge").textContent="COMPLETE";el("bar").style.width="100%";el("timing").textContent="Completed in "+Math.round((Date.now()-start)/1000)+" seconds · Job "+j.job_id;break}}}catch(err){el("badge").textContent="ERROR";el("stage").textContent=err.message;el("result").innerHTML="<div class='empty'>The job stopped. Check the Kaggle cell output for the ComfyUI error details.</div>"}finally{active=false;el("generate").disabled=false}};

@@ -42,7 +42,7 @@ cells = [
     3. Run the cells in order. The first model download is about 22 GB. The notebook can upload a private Kaggle dataset cache so later sessions can reuse the weights.
     4. Open the ngrok studio URL from the final setup cell. Enter the `FORGE_INFERENCE_KEY` value in its login box.
 
-    ComfyUI runs one diffusion model at a time using low-VRAM mode and CPU VAE. Kaggle's two T4 GPUs do not pool their VRAM. Generation and refinement may take several minutes; Kaggle may stop a session without notice.
+    Each Qwen diffusion model is loaded once and its GGUF layers are split 50/50 across `cuda:0` and `cuda:1` with the ComfyUI-MultiGPU DisTorch2 loader. The Qwen text encoder and VAE are placed on `cuda:1`. ComfyUI runs in GPU-only mode and startup fails if it cannot see both cards or the multi-GPU loader. This is model sharding to share VRAM; it does not make the two T4s a single 32 GB card or guarantee faster generation. Kaggle may stop a session without notice.
     """),
     code(r"""
     import os
@@ -64,6 +64,10 @@ cells = [
     MODEL_CACHE_VARIANT = "qwen-image-2512-edit-2511-q3-ks"
     MODEL_CACHE_ROOT = Path("/kaggle/temp/qwen-document-studio-models")
     AUTO_UPLOAD_MODEL_CACHE = True
+    MODEL_GPU_SPLIT = "cuda:0,50%;cuda:1,50%"
+    MODEL_COMPUTE_DEVICE = "cuda:0"
+    CLIP_DEVICE = "cuda:1"
+    VAE_DEVICE = "cuda:1"
 
     COMFY_DIR = Path("/kaggle/working/ComfyUI")
     COMFY_PORT = 8188
@@ -111,8 +115,11 @@ cells = [
     if not torch.cuda.is_available():
         raise RuntimeError("No CUDA GPU was found. Enable the Kaggle GPU accelerator, then rerun this cell.")
     GPU_NAMES = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    if len(GPU_NAMES) < 2:
+        raise RuntimeError(f"Two CUDA GPUs are required for the 50/50 Qwen model split; found {len(GPU_NAMES)}: {GPU_NAMES}")
     print("GPUs:", GPU_NAMES)
-    print("ComfyUI will use GPU 0. The second T4 is not pooled into a 32 GB device.")
+    print("The same Qwen model will be split across logical cuda:0 and cuda:1:", MODEL_GPU_SPLIT)
+    print("Logical cuda:0 and cuda:1 map to:", GPU_NAMES[:2])
     print(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, check=False).stdout)
 
     if not (STUDIO_REPO_DIR / "studio.py").is_file():
@@ -187,7 +194,7 @@ cells = [
     MODEL_FILES = [install_asset(*asset) for asset in assets]
     MODEL_TOTAL_GIB = sum(path.stat().st_size for path in MODEL_FILES) / 1024**3
     print(f"All model assets ready: {MODEL_TOTAL_GIB:.2f} GiB")
-    print("Model weights will be loaded sequentially; no weights are pushed to this public GitHub repository.")
+    print("Each Qwen diffusion model will be sharded across both T4s; weights are not pushed to this public GitHub repository.")
 
     MODEL_CACHE_SAVED = False
     if AUTO_UPLOAD_MODEL_CACHE and not MODEL_CACHE_RESTORED:
@@ -209,9 +216,9 @@ cells = [
         print("No upload needed; using the attached cache.")
     """),
     markdown(r"""
-    ## 3. Install ComfyUI and its GGUF nodes
+    ## 3. Install ComfyUI and its GGUF / dual-GPU nodes
 
-    The image generation and edit weights are both stored in the cache dataset. This cell links them into ComfyUI's model folders and preserves Kaggle's preinstalled PyTorch/CUDA packages.
+    The image generation and edit weights are both stored in the cache dataset. This cell installs pinned GGUF and MultiGPU nodes, links the models, and preserves Kaggle's preinstalled PyTorch/CUDA packages.
     """),
     code(r"""
     import subprocess
@@ -234,6 +241,20 @@ cells = [
         subprocess.run(["git", "clone", "--depth=1", "https://github.com/city96/ComfyUI-GGUF.git", str(NODE_DIR)], check=True, timeout=900)
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "-r", str(NODE_DIR / "requirements.txt")], check=True, timeout=900)
 
+    MULTIGPU_REPO = "https://github.com/CrashSensei/ComfyUI-MultiGPUs.git"
+    MULTIGPU_COMMIT = "f0ff9ad4852180dbc00677dbfc1c4fcf37aa5d4f"
+    MULTIGPU_DIR = COMFY_DIR / "custom_nodes" / "ComfyUI-MultiGPU"
+    MULTIGPU_DIR.mkdir(parents=True, exist_ok=True)
+    if not (MULTIGPU_DIR / ".git").is_dir():
+        subprocess.run(["git", "-C", str(MULTIGPU_DIR), "init"], check=True)
+        subprocess.run(["git", "-C", str(MULTIGPU_DIR), "remote", "add", "origin", MULTIGPU_REPO], check=True)
+    else:
+        subprocess.run(["git", "-C", str(MULTIGPU_DIR), "remote", "set-url", "origin", MULTIGPU_REPO], check=True)
+    subprocess.run(["git", "-C", str(MULTIGPU_DIR), "fetch", "--depth=1", "origin", MULTIGPU_COMMIT], check=True, timeout=900)
+    subprocess.run(["git", "-C", str(MULTIGPU_DIR), "checkout", "--force", "--detach", "FETCH_HEAD"], check=True)
+    if (MULTIGPU_DIR / "requirements.txt").is_file():
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "-r", str(MULTIGPU_DIR / "requirements.txt")], check=True, timeout=900)
+
     def link_model(source, target):
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_symlink() or target.exists():
@@ -253,9 +274,9 @@ cells = [
     print("ComfyUI model links ready:", GEN_MODEL, EDIT_MODEL, CLIP_MODEL, VAE_MODEL)
     """),
     markdown(r"""
-    ## 4. Start ComfyUI
+    ## 4. Start GPU-only ComfyUI with one Qwen model split across both T4s
 
-    ComfyUI loads the diffusion model only when a job arrives. This cell checks that the installed nodes include the Qwen image edit encoder before starting the studio.
+    One ComfyUI process sees both CUDA devices. DisTorch2 assigns half of each Qwen GGUF diffusion model's layers to each card; CLIP and VAE use `cuda:1`. This is GPU model sharding, not tensor-parallel speedup. The cell checks both visible GPUs and required nodes before continuing.
     """),
     code(r"""
     import os
@@ -274,11 +295,12 @@ cells = [
             old_comfy.kill()
 
     comfy_env = os.environ.copy()
-    comfy_env["CUDA_VISIBLE_DEVICES"] = "0"
+    comfy_env["CUDA_VISIBLE_DEVICES"] = "0,1"
+    comfy_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     comfy_handle = COMFY_LOG.open("w", encoding="utf-8")
     comfy_process = subprocess.Popen(
         [sys.executable, str(COMFY_DIR / "main.py"), "--listen", "127.0.0.1",
-         "--port", str(COMFY_PORT), "--lowvram", "--cpu-vae", "--disable-metadata"],
+         "--port", str(COMFY_PORT), "--gpu-only", "--disable-metadata"],
         cwd=str(COMFY_DIR), env=comfy_env, stdout=comfy_handle,
         stderr=subprocess.STDOUT, start_new_session=True,
     )
@@ -294,14 +316,29 @@ cells = [
         tail = COMFY_LOG.read_text(encoding="utf-8", errors="replace")[-4000:] if COMFY_LOG.exists() else "(no log)"
         raise RuntimeError("ComfyUI did not start. Recent log:\n" + tail)
 
+    system_stats = requests.get(COMFYUI_URL + "/system_stats", timeout=30).json()
+    comfy_cuda_devices = [device for device in system_stats.get("devices", []) if str(device.get("type", "")).lower() == "cuda"]
+    if len(comfy_cuda_devices) < 2:
+        raise RuntimeError(f"ComfyUI sees fewer than two CUDA GPUs ({len(comfy_cuda_devices)}). Check CUDA_VISIBLE_DEVICES and the Kaggle T4 x2 accelerator.")
+
     object_info = requests.get(COMFYUI_URL + "/object_info", timeout=30).json()
-    required_nodes = {"UnetLoaderGGUF", "CLIPLoaderGGUF", "TextEncodeQwenImageEditPlus", "ModelSamplingAuraFlow"}
+    required_nodes = {
+        "UnetLoaderGGUFDisTorch2MultiGPU", "CLIPLoaderGGUFMultiGPU", "VAELoaderMultiGPU",
+        "TextEncodeQwenImageEditPlus", "ModelSamplingAuraFlow",
+    }
     missing_nodes = sorted(required_nodes - object_info.keys())
     if missing_nodes:
         tail = COMFY_LOG.read_text(encoding="utf-8", errors="replace")[-4000:]
         raise RuntimeError("ComfyUI is up but is missing required nodes: " + repr(missing_nodes) + "\n" + tail)
-    print("ComfyUI ready; required Qwen and GGUF nodes are available.")
-    print("Weights load on first image job; low-VRAM mode is enabled.")
+    split_loader_inputs = object_info["UnetLoaderGGUFDisTorch2MultiGPU"].get("input", {})
+    split_loader_fields = set(split_loader_inputs.get("required", {})) | set(split_loader_inputs.get("optional", {}))
+    needed_split_fields = {"compute_device", "expert_mode_allocations"}
+    if not needed_split_fields <= split_loader_fields:
+        raise RuntimeError("The installed GGUF multi-GPU loader does not expose the split controls required by this notebook: " + repr(sorted(needed_split_fields - split_loader_fields)))
+    print("ComfyUI ready; CUDA devices:", [(device.get("index"), device.get("name")) for device in comfy_cuda_devices])
+    print("Qwen diffusion layers:", MODEL_GPU_SPLIT, "| compute:", MODEL_COMPUTE_DEVICE)
+    print("Qwen text encoder:", CLIP_DEVICE, "| VAE:", VAE_DEVICE)
+    print("GPU-only enabled: no configured CPU model offload. Each image job's active Qwen model is split across both T4s.")
     """),
     markdown(r"""
     ## 5. Start the studio API and ngrok tunnel
@@ -344,6 +381,11 @@ cells = [
         "QWEN_EDIT_MODEL": EDIT_MODEL,
         "QWEN_IMAGE_CLIP": CLIP_MODEL,
         "QWEN_IMAGE_VAE": VAE_MODEL,
+        "QWEN_MODEL_GPU_SPLIT": MODEL_GPU_SPLIT,
+        "QWEN_MODEL_COMPUTE_DEVICE": MODEL_COMPUTE_DEVICE,
+        "QWEN_CLIP_DEVICE": CLIP_DEVICE,
+        "QWEN_VAE_DEVICE": VAE_DEVICE,
+        "COMFY_GPU_ONLY": "true",
         "STUDIO_OUTPUT_DIR": str(OUTPUT_DIR),
         "STUDIO_UPLOAD_DIR": "/kaggle/temp/fictional-document-studio-uploads",
     })
@@ -415,7 +457,10 @@ cells = [
     import requests
 
     print("Studio:", requests.get(f"http://127.0.0.1:{STUDIO_PORT}/healthz", timeout=10).json())
-    print("ComfyUI:", "ready" if requests.get(COMFYUI_URL + "/system_stats", timeout=10).ok else "unavailable")
+    COMFY_STATS = requests.get(COMFYUI_URL + "/system_stats", timeout=10).json()
+    COMFY_GPUS = [device for device in COMFY_STATS.get("devices", []) if str(device.get("type", "")).lower() == "cuda"]
+    print("ComfyUI GPUs:", [(device.get("index"), device.get("name"), round((device.get("vram_total", 0) - device.get("vram_free", 0)) / 1024**3, 2), "GiB used") for device in COMFY_GPUS])
+    print("Configured Qwen layer split:", MODEL_GPU_SPLIT, "(one active diffusion model uses both cards)")
     if STUDIO_LOG.is_file():
         events = []
         for line in STUDIO_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
@@ -438,7 +483,10 @@ cells = [
     - **Qwen-Image-2512** produces the blank graphic artwork.
     - **Qwen-Image-Edit-2511** can refine the artwork using the optional layout and portrait references.
     - **Pillow** lays out the exact fictional text and adds the permanent watermark after image generation.
+    - Each active Qwen diffusion model is sharded across both visible CUDA devices. The text encoder and VAE are assigned to `cuda:1`.
     - The **OpenCode plugin** queues jobs and downloads completed PNGs into this repository's `generated_docs/` folder.
+
+    The two cards still have separate VRAM pools. Layer sharding helps distribute one model's weights, but it is not true tensor parallelism, so it may not make a generation faster. GPU-only mode can fail with an out-of-memory error if the selected resolution or model build exceeds the available VRAM.
 
     If the tunnel URL changes after restarting the Kaggle session, replace `baseUrl` in `%USERPROFILE%\.config\opencode\document-studio.json` with the newly printed URL. Kaggle may stop the runtime; ngrok does not extend Kaggle's session lifetime.
     """),
