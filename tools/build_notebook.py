@@ -318,7 +318,7 @@ cells = [
     import time
     from IPython.display import FileLink, display
     from kaggle_secrets import UserSecretsClient
-    from pyngrok import ngrok
+    from pyngrok import conf, ngrok
 
     secrets = UserSecretsClient()
     STUDIO_API_KEY = secrets.get_secret("FORGE_INFERENCE_KEY").strip()
@@ -369,10 +369,12 @@ cells = [
     if studio_process.poll() is not None:
         raise RuntimeError("Studio process stopped. Recent log:\n" + STUDIO_LOG.read_text(encoding="utf-8", errors="replace")[-3000:])
 
-    ngrok.set_auth_token(NGROK_AUTHTOKEN)
-    for tunnel in ngrok.get_tunnels():
+    ngrok_config = conf.get_default()
+    ngrok_config.auth_token = NGROK_AUTHTOKEN  # in-memory override; don't write a duplicate config token
+    ngrok.kill(pyngrok_config=ngrok_config)
+    for tunnel in ngrok.get_tunnels(pyngrok_config=ngrok_config):
         try:
-            ngrok.disconnect(tunnel.public_url)
+            ngrok.disconnect(tunnel.public_url, pyngrok_config=ngrok_config)
         except Exception:
             pass
     # Use ngrok v3 endpoint fields. `bind_tls=True` is a legacy option which
@@ -380,6 +382,7 @@ cells = [
     ngrok_tunnel = ngrok.connect(
         upstream={"url": f"http://127.0.0.1:{STUDIO_PORT}"},
         bindings=["public"],
+        pyngrok_config=ngrok_config,
     )
     STUDIO_PUBLIC_URL = ngrok_tunnel.public_url
     if not STUDIO_PUBLIC_URL.startswith("https://"):
